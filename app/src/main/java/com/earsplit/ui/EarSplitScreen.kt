@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.earsplit.model.BridgeTier
 import com.earsplit.model.DevLogLevel
 import com.earsplit.model.EarSplitUiState
 import com.earsplit.service.EarSplitActions
@@ -81,7 +82,7 @@ private const val PREEMPTED_EFFECT_BANNER =
     "音效控制权已被系统音效或其他均衡器抢占，请在系统设置中关闭 DeepX / 空间音频 / 全息音频后重试。"
 
 private const val CHANNEL_MECHANISM_NOTE =
-    "物理单侧静音模式：左/右耳仅静音另一侧声道（非单声道混音）；「静音」会同时静音双侧声道，方便边听歌边看无声视频/直播。"
+    "物理单侧静音与独立衰减模式：左/右耳仅静音另一侧声道（非单声道混音）；单应用音量通过 DSP 衰减实现（0%–100%），100% 且「正常」时不挂载音效；「静音」会同时静音双侧声道。"
 
 private const val FOCUS_POLICY_NOTE =
     "外部焦点策略生效时，已批准应用可同时发声且不打断音乐（来电/闹钟保持正常打断）；若降级为 AppOps 模式且某播放器拒播，请先关闭该应用的焦点屏蔽并先启动它。"
@@ -120,6 +121,12 @@ fun EarSplitScreen(
     val showGeneralStatusBanner =
         !ui.statusBannerMessage.isNullOrBlank() &&
             !(ui.unrecoveredLedgerCount > 0 && ui.statusBannerMessage == staleLedgerMessage)
+    val focusUnavailableHint = when {
+        ui.bridgeTier != BridgeTier.LOCAL_DUMP -> null
+        ui.forcedBridgeTier == BridgeTier.LOCAL_DUMP && ui.shizukuAvailable && ui.shizukuGranted ->
+            "当前已强制使用 DUMP 模式，请先切回自动通道以启用同播"
+        else -> "需启动并授权 Shizuku 才能生效（当前为 DUMP 应急模式）"
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -285,9 +292,11 @@ fun EarSplitScreen(
                     AppRoutingCard(
                         app = app,
                         onSelectRoute = { route -> actions.setAppRoute(app.packageName, app.uid, route) },
+                        onSetVolume = { volume, commit -> actions.setAppVolume(app.packageName, app.uid, volume, commit) },
                         onSetAllowConcurrent = { allow -> actions.setAllowConcurrent(app.packageName, app.uid, allow) },
                         onSetForceAppOpsMute = { enable -> actions.setForceAppOpsMute(app.packageName, app.uid, enable) },
                         onRemovePreApproved = { actions.removePreApprovedApp(app.packageName) },
+                        focusUnavailableHint = focusUnavailableHint,
                         modifier = Modifier.animateItem(),
                     )
                 }

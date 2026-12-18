@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import com.earsplit.EarSplitApplication
 import com.earsplit.MainActivity
 import com.earsplit.model.ChannelRoute
@@ -22,6 +23,10 @@ class EarSplitForegroundService : Service() {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val notifications get() = getSystemService(NotificationManager::class.java)
     private val audio get() = getSystemService(AudioManager::class.java)
+    private val playback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) =
+            coordinator.playbackHintChanged()
+    }
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) =
             coordinator.devicesChanged("连接输出设备 type=${addedDevices.filter { it.isSink }.map { it.type }}")
@@ -33,6 +38,7 @@ class EarSplitForegroundService : Service() {
         super.onCreate()
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "双耳分流", NotificationManager.IMPORTANCE_LOW))
         audio.registerAudioDeviceCallback(devices, null)
+        audio.registerAudioPlaybackCallback(playback, null)
     }
 
     private fun notification(summary: String): Notification {
@@ -74,6 +80,7 @@ class EarSplitForegroundService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        audio.unregisterAudioPlaybackCallback(playback)
         audio.unregisterAudioDeviceCallback(devices)
         coordinator.foregroundDestroyed()
         super.onDestroy()

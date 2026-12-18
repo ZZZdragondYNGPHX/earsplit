@@ -1,5 +1,7 @@
 package com.earsplit.model
 
+import com.earsplit.core.audiofx.DEFAULT_VOLUME_PERCENT
+
 enum class ChannelRoute { LEFT, NORMAL, RIGHT, MUTE }
 enum class BridgeTier { USER_SERVICE, DIRECT_BINDER, SHELL_FALLBACK, LOCAL_DUMP, UNAVAILABLE }
 enum class FocusEngineMode { EXTERNAL_POLICY, APPOPS_FALLBACK, INACTIVE }
@@ -26,6 +28,7 @@ data class ManagedAppUiModel(
     val isPaused: Boolean,
     val isPreApproved: Boolean,
     val route: ChannelRoute,
+    val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
     val allowConcurrentPlayback: Boolean,
     val forceAppOpsMuteOnBypass: Boolean,
     val activeSessionIds: List<Int>,
@@ -34,7 +37,17 @@ data class ManagedAppUiModel(
     val isDirectOrOffload: Boolean,
     val effectHealth: EffectHealth,
     val lastError: String?,
-)
+) {
+    // 兼容按旧参数顺序构造的调用方，Kotlin 位置参数不能跳过中间的默认值。
+    constructor(
+        packageName: String, uid: Int, appName: String, isCurrentlyPlaying: Boolean, isPaused: Boolean,
+        isPreApproved: Boolean, route: ChannelRoute, allowConcurrentPlayback: Boolean,
+        forceAppOpsMuteOnBypass: Boolean, activeSessionIds: List<Int>, playerTypes: List<String>,
+        trackFlags: Set<String>, isDirectOrOffload: Boolean, effectHealth: EffectHealth, lastError: String?,
+    ) : this(packageName, uid, appName, isCurrentlyPlaying, isPaused, isPreApproved, route,
+        DEFAULT_VOLUME_PERCENT, allowConcurrentPlayback, forceAppOpsMuteOnBypass, activeSessionIds,
+        playerTypes, trackFlags, isDirectOrOffload, effectHealth, lastError)
+}
 
 data class InstalledAppEntry(
     val packageName: String, val uid: Int, val appName: String, val isSystemApp: Boolean,

@@ -420,7 +420,7 @@ fun DevLogsSheet(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                 ) {
                                                     Text(
-                                                        text = "${app.appName} (${channelRouteLabel(app.route)})",
+                                                        text = "${app.appName} (${channelRouteLabel(app.route)} · ${app.volumePercent}%)",
                                                         style = MaterialTheme.typography.labelMedium,
                                                         color = colorScheme.onSurface,
                                                         maxLines = 1,

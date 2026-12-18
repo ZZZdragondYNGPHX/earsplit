@@ -34,6 +34,8 @@ class RoutingCoordinator(
     private var current: PrivilegedAudioBridge? = null
     private var policyFailed = false
     private var configured: Set<Int>? = null
+    private val pollingTiers = setOf(BridgeTier.LOCAL_DUMP, BridgeTier.SHELL_FALLBACK)
+    private var hintRefresh: Job? = null
     private var poll: Job? = null
     private var pollIntervalMs = 0L
     private var effectTimer: Job? = null
@@ -204,6 +206,7 @@ class RoutingCoordinator(
         capture?.cancel()
         capture = null
         poll?.cancel()
+        cancelHintRefresh()
         pollIntervalMs = 0L
         val previous = current
         current = null
@@ -268,24 +271,48 @@ class RoutingCoordinator(
         poll?.cancel()
         poll = scope.launch {
             delay(interval)
+            event { if (current === bridge) pollOnce(bridge) }
+        }
+    }
+
+    private fun cancelHintRefresh() {
+        hintRefresh?.cancel()
+        hintRefresh = null
+    }
+
+    fun playbackHintChanged() = event {
+        val bridge = current?.takeIf { it.tier in pollingTiers } ?: return@event
+        hintRefresh?.cancel()
+        hintRefresh = scope.launch {
+            delay(80)
+            val pending = coroutineContext.job
             event {
-                if (current !== bridge) return@event
-                try {
-                    val next = bridge.snapshots()
-                    if (next != streams) {
-                        updateStreams(next)
-                        return@event
-                    }
-                } catch (error: Throwable) {
-                    logs.write(tag, "读取播放流失败", DevLogLevel.WARN, error)
-                    if (bridge.tier == BridgeTier.LOCAL_DUMP && !platform.dumpPermissionGranted()) {
-                        refreshNow()
-                        return@event
-                    }
+                if (current === bridge && hintRefresh === pending) {
+                    hintRefresh = null
+                    pollOnce(bridge)
                 }
-                schedulePoll(bridge)
             }
         }
+    }
+
+    private suspend fun pollOnce(bridge: PrivilegedAudioBridge) {
+        try {
+            val next = bridge.snapshots()
+            if (next != streams) {
+                updateStreams(next)
+                return
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            val tag = if (bridge.tier == BridgeTier.LOCAL_DUMP) "DUMP" else "L3"
+            logs.write(tag, "读取播放流失败", DevLogLevel.WARN, error)
+            if (bridge.tier == BridgeTier.LOCAL_DUMP && !platform.dumpPermissionGranted()) {
+                refreshNow()
+                return
+            }
+        }
+        schedulePoll(bridge)
     }
 
     private fun media() = streams.filter {
@@ -326,7 +353,7 @@ class RoutingCoordinator(
         if (changed) logStreamChanges(before, active)
         if (changed) tracks = tracks.filter { t -> active.any { it.matches(t) } }
         val bridge = current
-        if (bridge != null && (bridge.tier == BridgeTier.SHELL_FALLBACK || bridge.tier == BridgeTier.LOCAL_DUMP))
+        if (bridge != null && bridge.tier in pollingTiers)
             schedulePoll(bridge)
         val needsTracks = active.any { stream ->
             if (stream.sessionId <= 0 || stream.playerType == AAUDIO) return@any true
@@ -396,7 +423,10 @@ class RoutingCoordinator(
         }
     }.groupBy { it.uid }
 
-    private val ManagedAppUiModel.managed get() = route != ChannelRoute.NORMAL || isPreApproved
+    private val ManagedAppUiModel.managed get() =
+        route != ChannelRoute.NORMAL || volumePercent < DEFAULT_VOLUME_PERCENT || isPreApproved
+
+    private fun preferences(pkg: String, uid: Int) = (intents[pkg] ?: approved[pkg])?.takeIf { it.uid == uid }
 
     private fun rows(groups: Map<Int, List<PlaybackStreamSnapshot>>): List<ManagedAppUiModel> {
         val apps = linkedMapOf<String, InstalledAppEntry>()
@@ -408,23 +438,24 @@ class RoutingCoordinator(
         }
         return apps.values.map { app ->
             val pkg = app.packageName
-            val prefs = (intents[pkg] ?: approved[pkg])?.takeIf { it.uid == app.uid }
+            val prefs = preferences(pkg, app.uid)
             val playing = groups[app.uid].orEmpty()
             val active = playing.any { it.playerState == STARTED }
             val ids = playing.map { it.sessionId }.filter { it > 0 }.distinct()
             val flags = tracks.filter { t -> playing.any { it.matches(t) } }.flatMap { it.flags }.toSet()
             val bypass = flags.any { it in setOf("DIRECT", "MMAP", "OFFLOAD") } ||
                 playing.any { it.playerType == AAUDIO || it.sessionId <= 0 }
-            val route = if (resetRoutes && pkg !in intents) ChannelRoute.NORMAL
-                else prefs?.defaultRoute ?: ChannelRoute.NORMAL
+            val routing = prefs?.takeUnless { resetRoutes && pkg !in intents }
+            val route = routing?.defaultRoute ?: ChannelRoute.NORMAL
+            val volume = routing?.volumePercent ?: DEFAULT_VOLUME_PERCENT
             val health = ids.map(effects::health)
             ManagedAppUiModel(pkg, app.uid, app.appName, active, !active && playing.isNotEmpty(),
-                approved[pkg]?.uid == app.uid, route, prefs?.allowConcurrent == true, prefs?.forceAppOpsMute == true,
+                approved[pkg]?.uid == app.uid, route, volume, prefs?.allowConcurrent == true, prefs?.forceAppOpsMute == true,
                 ids, playing.map { playerName(it.playerType) }.distinct(), flags, bypass,
                 when {
                     EffectHealth.PREEMPTED in health -> EffectHealth.PREEMPTED
                     EffectHealth.ERROR in health -> EffectHealth.ERROR
-                    bypass && route != ChannelRoute.NORMAL -> EffectHealth.BYPASSED_DIRECT
+                    bypass && (route != ChannelRoute.NORMAL || volume < DEFAULT_VOLUME_PERCENT) -> EffectHealth.BYPASSED_DIRECT
                     EffectHealth.ACTIVE in health -> EffectHealth.ACTIVE
                     EffectHealth.PAUSED_GRACE in health -> EffectHealth.PAUSED_GRACE
                     else -> EffectHealth.IDLE
@@ -439,15 +470,18 @@ class RoutingCoordinator(
             hasPreemptedEffect = apps.any { it.effectHealth == EffectHealth.PREEMPTED })
     }
 
-    private suspend fun reconcile(retry: Boolean = false, previouslyPlaying: Set<Pair<Int, Int>>? = null) {
+    private suspend fun reconcile(
+        retry: Boolean = false, previouslyPlaying: Set<Pair<Int, Int>>? = null, quiet: Boolean = false,
+    ) {
         val bridge = current ?: return render()
         val groups = grouped()
         val apps = rows(groups)
         val targets = mutableMapOf<Int, EffectTarget>()
-        apps.filter { it.route != ChannelRoute.NORMAL }.forEach { app ->
+        for (app in apps) {
+            val gains = targetGains(app.route, app.volumePercent) ?: continue
             app.activeSessionIds.forEach { id ->
                 val active = groups[app.uid].orEmpty().any { it.sessionId == id && it.playerState == STARTED }
-                targets[id] = EffectTarget(app.uid, app.route, active)
+                targets[id] = EffectTarget(app.uid, gains, active)
             }
         }
         val started = previouslyPlaying != null && apps.any { app ->
@@ -455,13 +489,14 @@ class RoutingCoordinator(
                 it.playerState == STARTED && (it.uid to it.sessionId) !in previouslyPlaying
             }
         }
-        val wait = effects.reconcile(targets, platform.elapsedMs(), retry, checkPlaying = started) { callback ->
+        val wait = effects.reconcile(targets, platform.elapsedMs(), retry, checkPlaying = started, quiet = quiet) { callback ->
             event { if (effects.onEvent(callback)) reconcile() }
         }
         effectTimer?.cancel()
         effectTimer = wait?.let { scope.launch { delay(it); event { if (current === bridge) reconcile() } } }
 
-        if (bridge.tier == BridgeTier.LOCAL_DUMP) return render(groups)
+        // 拖动音量不改变焦点或 AppOps，避免在预览期间触发账本写入。
+        if (quiet || bridge.tier == BridgeTier.LOCAL_DUMP) return render(groups)
         val uids = apps.filter { it.allowConcurrentPlayback }.map { it.uid }.toSet()
         val external = configureFocus(bridge, uids)
         val desired = buildSet {
@@ -497,9 +532,12 @@ class RoutingCoordinator(
 
     private fun change(pkg: String, uid: Int, edit: (PreApprovedAppRecord) -> PreApprovedAppRecord) = event {
         check(platform.resolve(uid, pkg) != null) { "应用 UID 已变化" }
-        val before = (intents[pkg] ?: approved[pkg])?.takeIf { it.uid == uid }
+        val before = preferences(pkg, uid)
         val record = edit(before ?: PreApprovedAppRecord(pkg, uid, ChannelRoute.NORMAL, false, false))
-        if (approved[pkg]?.uid == uid) saveApproved(approved + (pkg to record))
+        approved[pkg]?.takeIf { it.uid == uid }?.let { preset ->
+            // 并发切换路由或权限时，未提交的滑块预览只保留在内存中。
+            saveApproved(approved + (pkg to record.copy(volumePercent = preset.volumePercent)))
+        }
         intents[pkg] = record
         if (current?.tier in shizukuTiers && record.forceAppOpsMute && record.defaultRoute == ChannelRoute.MUTE &&
             media().any { it.uid == uid && it.playerState == STARTED }) diagnose()
@@ -514,6 +552,22 @@ class RoutingCoordinator(
 
     override fun setAppRoute(packageName: String, uid: Int, route: ChannelRoute) =
         change(packageName, uid) { it.copy(defaultRoute = route) }
+
+    override fun setAppVolume(packageName: String, uid: Int, volumePercent: Int, commit: Boolean) = event {
+        val app = checkNotNull(platform.resolve(uid, packageName)) { "应用 UID 已变化" }
+        val clamped = volumePercent.coerceIn(0, 100)
+        val before = preferences(packageName, uid)
+        val record = before?.copy(volumePercent = clamped)
+            ?: PreApprovedAppRecord(packageName, uid, ChannelRoute.NORMAL, false, false, clamped)
+        if (commit) {
+            approved[packageName]?.takeIf { it.uid == uid }?.let { preset ->
+                saveApproved(approved + (packageName to preset.copy(volumePercent = clamped)))
+            }
+        }
+        intents[packageName] = record
+        if (commit) logs.write("音量", "${app.appName}($uid) 音量=${clamped}% (${volumePercentToGainDb(clamped)}dB)")
+        reconcile(retry = false, quiet = !commit)
+    }
 
     override fun setAllowConcurrent(packageName: String, uid: Int, allow: Boolean) =
         change(packageName, uid) { it.copy(allowConcurrent = allow) }
@@ -625,6 +679,7 @@ class RoutingCoordinator(
         startPending = false
         effectTimer?.cancel()
         reconnect?.cancel()
+        cancelHintRefresh()
         poll?.cancel()
         effects.reconcile(emptyMap(), platform.elapsedMs(), false) {}
         intents.clear()

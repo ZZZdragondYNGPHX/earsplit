@@ -11,6 +11,7 @@ interface EarSplitActions {
     fun refreshNow()
     fun startServiceAndConnect()
     fun setAppRoute(packageName: String, uid: Int, route: ChannelRoute)
+    fun setAppVolume(packageName: String, uid: Int, volumePercent: Int, commit: Boolean = true)
     fun setAllowConcurrent(packageName: String, uid: Int, allow: Boolean)
     fun setForceAppOpsMute(packageName: String, uid: Int, enable: Boolean)
     fun addPreApprovedApp(

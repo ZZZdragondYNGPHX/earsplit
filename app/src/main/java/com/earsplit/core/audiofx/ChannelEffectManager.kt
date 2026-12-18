@@ -4,11 +4,33 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import com.earsplit.core.logging.DevLogStore
 import com.earsplit.model.*
+import kotlin.math.log10
+import kotlin.math.round
+
+const val DEFAULT_VOLUME_PERCENT = 100
+const val MUTED_GAIN_DB = -100f
+
+fun volumePercentToGainDb(volumePercent: Int): Float = when (val clamped = volumePercent.coerceIn(0, 100)) {
+    0 -> MUTED_GAIN_DB
+    100 -> 0f
+    else -> (round(40.0 * log10(clamped / 100.0) * 10.0) / 10.0).toFloat().coerceIn(MUTED_GAIN_DB, 0f)
+}
+
+fun targetGains(route: ChannelRoute, volumePercent: Int): Pair<Float, Float>? {
+    if (route == ChannelRoute.NORMAL && volumePercent >= DEFAULT_VOLUME_PERCENT) return null
+    val gain = volumePercentToGainDb(volumePercent)
+    return when (route) {
+        ChannelRoute.LEFT -> gain to MUTED_GAIN_DB
+        ChannelRoute.RIGHT -> MUTED_GAIN_DB to gain
+        ChannelRoute.NORMAL -> gain to gain
+        ChannelRoute.MUTE -> MUTED_GAIN_DB to MUTED_GAIN_DB
+    }
+}
 
 interface ChannelEffect {
     fun hasControl(): Boolean
     val enabled: Boolean
-    fun apply(left: Float, right: Float)
+    fun apply(left: Float, right: Float, log: Boolean = true)
     fun release()
 }
 
@@ -51,20 +73,22 @@ private class AndroidEffect(
     override fun hasControl() = effect.hasControl()
     override val enabled get() = effect.enabled
 
-    override fun apply(left: Float, right: Float) {
+    override fun apply(left: Float, right: Float, log: Boolean) {
         effect.setInputGainbyChannel(0, left)
         effect.setInputGainbyChannel(1, right)
         check(effect.setEnabled(true) == AudioEffect.SUCCESS) { "DSP 启用失败" }
-        val actual = try {
-            "${effect.getInputGainByChannelIndex(0)}/${effect.getInputGainByChannelIndex(1)}"
-        } catch (error: RuntimeException) {
-            logs.write("DSP", "session=${request.session} 增益回读失败", DevLogLevel.WARN, error)
-            "unknown"
-        }
         val active = enabled
         val control = hasControl()
-        logs.write("DSP", "挂载 session=${request.session} uid=${request.uid} req=$left/$right " +
-            "actual=$actual enabled=$active control=$control prio=$priority")
+        if (log) {
+            val actual = try {
+                "${effect.getInputGainByChannelIndex(0)}/${effect.getInputGainByChannelIndex(1)}"
+            } catch (error: RuntimeException) {
+                logs.write("DSP", "session=${request.session} 增益回读失败", DevLogLevel.WARN, error)
+                "unknown"
+            }
+            logs.write("DSP", "挂载 session=${request.session} uid=${request.uid} req=$left/$right " +
+                "actual=$actual enabled=$active control=$control prio=$priority")
+        }
         if (!control) notify(EffectStatus.CONTROL_LOST)
         else if (!active) notify(EffectStatus.DISABLED)
     }
@@ -80,7 +104,7 @@ private class AndroidEffect(
     }
 }
 
-data class EffectTarget(val uid: Int, val route: ChannelRoute, val playing: Boolean)
+data class EffectTarget(val uid: Int, val gains: Pair<Float, Float>, val playing: Boolean)
 
 // 所有方法均在 RoutingCoordinator 的 Mutex 内调用。系统回调仅投递事件。
 class ChannelEffectManager(
@@ -89,7 +113,8 @@ class ChannelEffectManager(
         { request, notify -> AndroidEffect(request, logs, notify) },
 ) {
     private class Handle(val uid: Int, val generation: Long, val effect: ChannelEffect) {
-        var route = ChannelRoute.NORMAL
+        var appliedLeft: Float? = null
+        var appliedRight: Float? = null
         var pausedAt: Long? = null
         var preempted = false
         var disabled = false
@@ -108,7 +133,10 @@ class ChannelEffectManager(
             EffectStatus.CONTROL_GAINED, EffectStatus.CONTROL_LOST -> {
                 val granted = event.status == EffectStatus.CONTROL_GAINED
                 handle.preempted = !granted
-                if (granted) handle.route = ChannelRoute.NORMAL
+                if (granted) {
+                    handle.appliedLeft = null
+                    handle.appliedRight = null
+                }
                 logs.write("DSP", "session=${event.session} 控制权=$granted",
                     if (granted) DevLogLevel.INFO else DevLogLevel.WARN)
             }
@@ -141,7 +169,7 @@ class ChannelEffectManager(
 
     fun reconcile(
         targets: Map<Int, EffectTarget>, now: Long, retry: Boolean, checkPlaying: Boolean = false,
-        notify: (EffectEvent) -> Unit,
+        quiet: Boolean = false, notify: (EffectEvent) -> Unit,
     ): Long? {
         errors.keys.retainAll(targets.keys)
         autoRetryCount.keys.retainAll(targets.keys)
@@ -150,7 +178,7 @@ class ChannelEffectManager(
         val checkAfterAttach = mutableListOf<Int>()
         for ((id, handle) in handles.toMap()) {
             val target = targets[id]
-            if (target == null || target.uid != handle.uid || target.route == ChannelRoute.NORMAL) {
+            if (target == null || target.uid != handle.uid) {
                 release(id)
             } else if (target.playing) {
                 if (!retry && (checkPlaying || handle.pausedAt != null)) checkAfterAttach += id
@@ -161,12 +189,15 @@ class ChannelEffectManager(
             }
         }
         for ((id, target) in targets) {
-            if (id <= 0 || target.route == ChannelRoute.NORMAL) continue
+            if (id <= 0) continue
             val old = handles[id]
             if (!target.playing && old == null) continue
-            if (!retry && (old?.preempted == true || old?.route == target.route)) continue
-            if (!retry && old == null && id in repairAfter && id in errors) continue
-            attach(id, target, retry, notify)
+            if (!retry && old != null && (old.preempted ||
+                (old.appliedLeft == target.gains.first && old.appliedRight == target.gains.second))) continue
+            if (!retry && old == null && id in errors &&
+                (id in repairAfter || (autoRetryCount[id] ?: 0) > 3)) continue
+            if (retry && old == null && id in errors) autoRetryCount.remove(id)
+            attach(id, target, retry, notify, log = old == null || retry || !quiet)
             if (old == null && id in errors && target.playing) {
                 val attempts = (autoRetryCount[id] ?: 0) + 1
                 autoRetryCount[id] = attempts
@@ -218,9 +249,10 @@ class ChannelEffectManager(
         return deadline?.minus(now)
     }
 
-    private fun attach(id: Int, target: EffectTarget, rebuild: Boolean, notify: (EffectEvent) -> Unit) {
-        val left = if (target.route == ChannelRoute.LEFT) 0f else -100f
-        val right = if (target.route == ChannelRoute.RIGHT) 0f else -100f
+    private fun attach(
+        id: Int, target: EffectTarget, rebuild: Boolean, notify: (EffectEvent) -> Unit, log: Boolean = true,
+    ) {
+        val (left, right) = target.gains
         try {
             val pausedAt = handles[id]?.pausedAt
             if (rebuild) release(id)
@@ -231,15 +263,18 @@ class ChannelEffectManager(
                 }
                 Handle(target.uid, generation, effect).also { it.pausedAt = pausedAt }
             }
-            errors.remove(id)
-            autoRetryCount.remove(id)
             if (!handle.effect.hasControl()) {
+                errors.remove(id)
+                autoRetryCount.remove(id)
                 handle.preempted = true
                 logs.write("DSP", "session=$id 无控制权，等待系统归还", DevLogLevel.WARN)
                 return
             }
-            handle.effect.apply(left, right)
-            handle.route = target.route
+            handle.effect.apply(left, right, log = log)
+            errors.remove(id)
+            autoRetryCount.remove(id)
+            handle.appliedLeft = left
+            handle.appliedRight = right
             handle.disabled = false
         } catch (error: Throwable) {
             release(id)

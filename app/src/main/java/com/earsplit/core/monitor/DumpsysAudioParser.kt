@@ -51,15 +51,16 @@ object DumpsysAudioParser {
     private val track = Regex("""^(?:(F\d+)\s+)?(?:[SP?]\s+)?\d+\s+yes\s+(\d+)(?:\s*/\s*(\d+))?\s+(-?\d+)\s+""", RegexOption.IGNORE_CASE)
     private val inactive = Regex("""^(?:(?:F\d+|[SP?])\s+)*\d+\s+NO\s+""")
     private val mmap = Regex("""^(\d+)(?:\s*/\s*(\d+))?\s+(-?\d+)\s+""")
-    private val flag = Regex("""FAST|DIRECT|OFFLOAD|MMAP""")
+    private val flag = Regex("""FAST|DIRECT|OFFLOAD|MMAP|SPATIALIZER""")
     private val outputBits = Regex("""(?i)flags\s*[:=]?\s*0x([0-9a-f]+)""")
     private val space = Regex("""\s+""")
 
     fun parseAudioFlinger(text: String): List<TrackDiagnostic> = buildList {
-        forEachTrack(text) { track, _, _ -> add(track) }
+        forEachTrack(text) { track, _, _, _ -> add(track) }
     }
 
-    private fun forEachTrack(text: String, accept: (TrackDiagnostic, String, String) -> Unit) {
+    private fun forEachTrack(text: String, accept: (TrackDiagnostic, List<String>, String, String) -> Unit) {
+        var thread = mutableListOf<String>()
         var header = ""
         var input = false
         var columns = emptyList<String>()
@@ -68,15 +69,24 @@ object DumpsysAudioParser {
             val line = raw.trim().uppercase()
             if (line.startsWith("OUTPUT THREAD") || line.startsWith("INPUT THREAD")) {
                 input = line.startsWith("INPUT")
+                thread = mutableListOf(raw)
                 flags = namedFlags(line)
                 columns = emptyList()
+                header = ""
             } else if (input) continue
-            else if (line.startsWith("AUDIOSTREAMOUT:") || line.startsWith("OUTPUT FLAGS")) {
-                flags = flags + namedFlags(line) + outputFlags(outputBits.field(line))
-            } else if ("SESSION" in line && "FLAGS" in line) {
+            else if ("SESSION" in line && "FLAGS" in line) {
                 header = raw
                 columns = if ("SOURCE" in line) emptyList() else line.split(space)
-            } else if (columns.isNotEmpty()) {
+            } else if (columns.isEmpty()) {
+                val output = line.startsWith("AUDIOSTREAMOUT:") || line.startsWith("OUTPUT FLAGS") ||
+                    line.startsWith("FLAGS")
+                if (header.isEmpty() && thread.isNotEmpty() &&
+                    (output || line.startsWith("CHANNEL MASK:") || line.startsWith("DEVICE:") ||
+                        line.startsWith("OUTPUT DEVICE"))) {
+                    thread += raw
+                }
+                if (output) flags = flags + namedFlags(line) + outputFlags(outputBits.field(line))
+            } else {
                 val row = line.split(space)
                 fun column(name: String) = row.getOrNull(columns.indexOf(name))
                 // AOSP 的 Flags 为控制块或属性位，不能当作 AUDIO_OUTPUT_FLAG_*。
@@ -106,12 +116,12 @@ object DumpsysAudioParser {
                         continue
                     }
                 }
-                accept(diagnostic, header, raw)
+                accept(diagnostic, thread, header, raw)
             }
         }
     }
 
-    private val chainHeader = Regex("""(?i)^(?:\d+\s+)?Effect Chains?\s*:?\s*$""")
+    private val chainHeader = Regex("""(?i)^(?:\d+\s+)?(Orphan\s+)?Effect Chains?\s*:?\s*$""")
     private val chainSession = Regex(
         """(?i)^(?:(?:\d+\s+)?effects?(?:\s+chain)?\s+(?:for\s+)?)?session(?:\s*id)?[\s:=#]+(-?\d+)\b""",
     )
@@ -136,9 +146,15 @@ object DumpsysAudioParser {
                 if (player.sessionId > 0) sessions += player.sessionId
             }
         }
+        var lastThread: List<String>? = null
         var lastHeader = ""
-        forEachTrack(flinger) { track, header, raw ->
+        forEachTrack(flinger) { track, thread, header, raw ->
             if (matches(track.uid, track.sessionId)) {
+                if (lastThread !== thread) {
+                    thread.forEach(::append)
+                    lastThread = thread
+                    lastHeader = ""
+                }
                 if (lastHeader != header) append(header)
                 lastHeader = header
                 append(raw)
@@ -147,24 +163,34 @@ object DumpsysAudioParser {
         }
 
         // AOSP: N Effect Chains → N effects for session X → Effect ID / 状态表 → Local log。
+        var currentThread: String? = lastThread?.firstOrNull()
+        var threadLine: String? = null
         var header: String? = null
         var selected = false
         var input = false
+        var orphan = false
         for (raw in flinger.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("Input thread", true) || line.startsWith("Output thread", true)) {
                 input = line.startsWith("Input", true)
+                threadLine = if (input) null else raw
                 header = null
                 selected = false
-            } else if (input) continue
-            else if (chainHeader.matches(line)) {
-                header = raw
+            } else if (chainHeader.matches(line)) {
+                orphan = line.contains("Orphan", ignoreCase = true)
+                if (orphan) threadLine = null
+                header = if (input && !orphan) null else raw
                 selected = false
             } else if (header != null) {
                 val sid = chainSession.field(line).toIntOrNull()
                 if (sid != null) {
-                    selected = sid in sessions
+                    selected = sid in sessions || (!orphan && sid == 0)
                     if (selected && header.isNotEmpty()) {
+                        if (!orphan && threadLine != null && threadLine != currentThread) {
+                            append(threadLine)
+                            currentThread = threadLine
+                        }
+                        if (orphan) currentThread = null
                         append(header)
                         header = ""
                     }
@@ -188,6 +214,7 @@ object DumpsysAudioParser {
         if (bits and 4 != 0) add("FAST")
         if (bits and 0x10 != 0) add("OFFLOAD")
         if (bits and 0x4000 != 0) add("MMAP")
+        if (bits and 0x40000 != 0) add("SPATIALIZER")
     }
 }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.earsplit.core.audiofx.DEFAULT_VOLUME_PERCENT
 import com.earsplit.model.ChannelRoute
 import kotlinx.coroutines.flow.first
 
@@ -18,7 +19,20 @@ data class LedgerEntry(
 data class PreApprovedAppRecord(
     val packageName: String, val uid: Int, val defaultRoute: ChannelRoute,
     val allowConcurrent: Boolean, val forceAppOpsMute: Boolean,
+    val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
 )
+
+internal fun decodeApproval(row: String): PreApprovedAppRecord {
+    val fields = row.split('|')
+    require(fields.size in 5..6) { "预授权记录列数错误" }
+    val (pkg, uid, route, allow, force) = fields
+    return PreApprovedAppRecord(pkg, uid.toInt(), ChannelRoute.valueOf(route),
+        allow.toBooleanStrict(), force.toBooleanStrict(),
+        fields.getOrNull(5)?.toInt()?.coerceIn(0, 100) ?: DEFAULT_VOLUME_PERCENT)
+}
+
+internal fun encodeApproval(r: PreApprovedAppRecord) =
+    "${r.packageName}|${r.uid}|${r.defaultRoute}|${r.allowConcurrent}|${r.forceAppOpsMute}|${r.volumePercent}"
 
 interface LedgerStore {
     suspend fun entries(): List<LedgerEntry>
@@ -56,17 +70,9 @@ class FocusLedgerStore(context: Context) : LedgerStore {
         data.edit { it[ledger] = it[ledger].orEmpty() - encode(entry) }
     }
 
-    override suspend fun approvals() = data.data.first()[approved].orEmpty().map {
-        val (pkg, uid, route, allow, force) = it.split('|')
-        PreApprovedAppRecord(pkg, uid.toInt(), ChannelRoute.valueOf(route),
-            allow.toBooleanStrict(), force.toBooleanStrict())
-    }
+    override suspend fun approvals() = data.data.first()[approved].orEmpty().map(::decodeApproval)
 
     override suspend fun saveApprovals(records: Collection<PreApprovedAppRecord>) {
-        data.edit {
-            it[approved] = records.map { r ->
-                "${r.packageName}|${r.uid}|${r.defaultRoute}|${r.allowConcurrent}|${r.forceAppOpsMute}"
-            }.toSet()
-        }
+        data.edit { it[approved] = records.mapTo(mutableSetOf(), ::encodeApproval) }
     }
 }
